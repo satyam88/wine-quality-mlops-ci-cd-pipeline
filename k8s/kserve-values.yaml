@@ -1,0 +1,12 @@
+# Settings for the KServe Helm chart (kserve-resources v0.21.0), used by platform.yml
+kserve:
+  controller:
+    deploymentMode: Standard            # plain Kubernetes Deployments (no Knative)
+    gateway:
+      domain: cloudcortex.in            # our domain in Route 53
+      domainTemplate: "{{ .Name }}.{{ .IngressDomain }}"   # wine-quality -> wine-quality.cloudcortex.in
+      urlScheme: https                  # the URL KServe shows for each model
+      ingressGateway:
+        enableGatewayApi: true          # route with the Gateway API (HTTPRoutes)
+        createGateway: false            # we bring our own Gateway (k8s/gateway.yaml)
+        kserveGateway: kserve/kserve-ingress-gateway

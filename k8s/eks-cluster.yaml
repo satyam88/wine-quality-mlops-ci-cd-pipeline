@@ -1,0 +1,45 @@
+# Demo EKS cluster for the wine quality pipeline (Module 09)
+# Create:  eksctl create cluster -f k8s/eks-cluster.yaml     (about 20 minutes)
+# Delete:  eksctl delete cluster -f k8s/eks-cluster.yaml     (always, after the demo)
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: wine-mlops-eks
+  region: ap-south-1            # change to your region
+  version: "1.34"
+
+# IAM for pods: the AWS Load Balancer Controller may create load balancers,
+# cert-manager may write the DNS-01 TXT records into Route 53
+iam:
+  podIdentityAssociations:
+    - namespace: kube-system
+      serviceAccountName: aws-load-balancer-controller
+      createServiceAccount: true
+      wellKnownPolicies:
+        awsLoadBalancerController: true
+    - namespace: cert-manager
+      serviceAccountName: cert-manager
+      createServiceAccount: false     # the cert-manager add-on creates it
+      wellKnownPolicies:
+        certManager: true
+
+# EKS add-ons: networking, pod identity, metrics, disks and cert-manager for KServe
+addonsConfig:
+  autoApplyPodIdentityAssociations: true
+addons:
+  - name: vpc-cni
+  - name: coredns
+  - name: kube-proxy
+  - name: eks-pod-identity-agent
+  - name: metrics-server
+  - name: aws-ebs-csi-driver
+  - name: cert-manager
+
+managedNodeGroups:
+  - name: workers
+    instanceType: t3.large
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 3
+    volumeSize: 30

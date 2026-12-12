@@ -1,0 +1,30 @@
+# Envoy Gateway on Amazon EKS.
+# The EnvoyProxy tells Envoy Gateway to create its Service with these annotations,
+# so the AWS Load Balancer Controller gives it a public Network Load Balancer (NLB).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: aws-nlb
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        annotations:
+          service.beta.kubernetes.io/aws-load-balancer-type: external
+          service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+          service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+---
+# The class KServe's gateway uses; parametersRef applies the settings above
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: aws-nlb
+    namespace: envoy-gateway-system

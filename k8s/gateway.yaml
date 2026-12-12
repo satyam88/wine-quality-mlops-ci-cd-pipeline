@@ -1,0 +1,46 @@
+# The public entrance of the cluster (Gateway API), used by KServe for the models.
+#   https://<model>.cloudcortex.in   -> TLS ends here, then KServe's route to the model
+#   http://...                       -> 301 redirect to https
+# Envoy Gateway runs it; the AWS Load Balancer Controller puts an NLB in front (gatewayclass.yaml).
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: kserve-ingress-gateway
+  namespace: kserve
+spec:
+  gatewayClassName: envoy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same                # only the redirect route below (namespace kserve)
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.cloudcortex.in"  # every model: wine-quality.cloudcortex.in, ...
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: cloudcortex-tls   # made by cert-manager (certificate.yaml)
+      allowedRoutes:
+        namespaces:
+          from: All                 # KServe's routes, in the model's namespace
+---
+# Every plain-HTTP request gets a 301 redirect to the same URL with https
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: kserve
+spec:
+  parentRefs:
+    - name: kserve-ingress-gateway
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

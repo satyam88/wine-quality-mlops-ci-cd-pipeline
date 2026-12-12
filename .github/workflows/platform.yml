@@ -1,0 +1,104 @@
+# Installs the MLOps platform on the EKS cluster (run once, and again after k8s/ changes):
+#   AWS Load Balancer Controller, Envoy Gateway + HTTPS gateway, KServe,
+#   MLflow, Evidently UI and the inference logger, and https://wine-quality.cloudcortex.in
+name: Platform
+
+on:
+  workflow_dispatch:                    # "Run workflow" button in the Actions tab
+  push:
+    branches: [main]
+    paths:
+      - "k8s/storageclass.yaml"
+      - "k8s/gatewayclass.yaml"
+      - "k8s/gateway.yaml"
+      - "k8s/certificate.yaml"
+      - "k8s/kserve-values.yaml"
+      - "k8s/mlflow.yaml"
+      - "k8s/evidently.yaml"
+      - "k8s/inference-logger.yaml"
+      - ".github/workflows/platform.yml"
+
+permissions:
+  id-token: write                       # lets the job sign in to AWS with OIDC (no keys)
+  contents: read
+
+env:
+  CLUSTER: ${{ vars.EKS_CLUSTER }}
+  REGION: ${{ vars.AWS_REGION }}
+  MODEL_HOST: wine-quality.cloudcortex.in   # the public name of the model
+
+jobs:
+  platform:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Connect to the EKS cluster
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+          kubectl get nodes
+
+      - name: Default disk type and AWS Load Balancer Controller
+        run: |
+          kubectl apply -f k8s/storageclass.yaml
+          VPC_ID=$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
+            --query cluster.resourcesVpcConfig.vpcId --output text)
+          helm repo add eks https://aws.github.io/eks-charts --force-update
+          helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+            --version 3.6.3 -n kube-system \
+            --set clusterName="$CLUSTER" --set region="$REGION" --set vpcId="$VPC_ID" \
+            --set serviceAccount.create=false --set serviceAccount.name=aws-load-balancer-controller \
+            --wait
+
+      - name: Gateway API (Envoy Gateway) with HTTPS
+        run: |
+          helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --version v1.8.1 \
+            -n envoy-gateway-system --create-namespace --wait
+          kubectl apply -f k8s/gatewayclass.yaml
+          kubectl create namespace kserve --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f k8s/gateway.yaml -f k8s/certificate.yaml
+
+      - name: KServe
+        run: |
+          helm upgrade --install kserve-crd oci://ghcr.io/kserve/charts/kserve-crd --version v0.21.0 \
+            -n kserve --create-namespace --wait
+          helm upgrade --install kserve oci://ghcr.io/kserve/charts/kserve-resources --version v0.21.0 \
+            -n kserve -f k8s/kserve-values.yaml --wait
+
+      - name: MLflow, Evidently UI and the inference logger
+        run: |
+          kubectl apply -f k8s/mlflow.yaml -f k8s/evidently.yaml -f k8s/inference-logger.yaml
+          kubectl rollout status deployment/mlflow -n mlops --timeout=300s
+          kubectl rollout status deployment/evidently -n mlops --timeout=300s
+          kubectl rollout status deployment/inference-logger --timeout=300s
+
+      - name: Point wine-quality.cloudcortex.in at the load balancer (Route 53)
+        run: |
+          # Wait until the AWS Load Balancer Controller has given the gateway its NLB
+          for i in $(seq 1 60); do
+            NLB=$(kubectl get gateway -n kserve kserve-ingress-gateway -o jsonpath='{.status.addresses[0].value}')
+            [ -n "$NLB" ] && break
+            sleep 5
+          done
+          echo "Load balancer: $NLB"
+          aws route53 change-resource-record-sets --hosted-zone-id "${{ vars.HOSTED_ZONE_ID }}" \
+            --change-batch "{\"Changes\": [{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {
+              \"Name\": \"${MODEL_HOST}\", \"Type\": \"CNAME\", \"TTL\": 60,
+              \"ResourceRecords\": [{\"Value\": \"${NLB}\"}]}}]}"
+
+      - name: Wait for the HTTPS certificate
+        run: |
+          kubectl wait --for=condition=Ready certificate/cloudcortex-tls -n kserve --timeout=600s
+          kubectl get certificate -n kserve
+
+      - name: Show what is running
+        run: |
+          kubectl get pods -A | grep -E "NAMESPACE|mlops|kserve|envoy|inference-logger|load-balancer|cert-manager"
+          kubectl get gateway -n kserve
