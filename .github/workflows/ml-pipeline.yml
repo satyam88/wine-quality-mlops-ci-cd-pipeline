@@ -1,0 +1,207 @@
+# The ML pipeline for the wine quality model
+#
+#   push to main / Run workflow button / data drift (monitoring.yml)
+#     -> test     pytest (also on pull requests)
+#     -> train    download the data, train, log + register in MLflow on EKS,
+#                 promote to @champion only if it beats the current champion
+#     -> build    Docker image of the new champion, smoke test, push to Amazon ECR
+#     -> deploy   update the KServe InferenceService on EKS, smoke test the live endpoint
+name: ML pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "requirements.txt"
+      - "request.json"
+      - "k8s/inferenceservice.yaml"
+      - ".github/workflows/ml-pipeline.yml"
+  pull_request:
+  workflow_dispatch:
+
+# One run at a time: a second push waits instead of racing the first
+concurrency:
+  group: ml-pipeline
+  cancel-in-progress: false
+
+env:
+  CLUSTER: ${{ vars.EKS_CLUSTER }}
+  REGION: ${{ vars.AWS_REGION }}
+  PYTHONUNBUFFERED: "1"                 # print Python output right away, in order
+  MODEL_NAME: wine-quality-model
+  MODEL_URL: https://wine-quality.cloudcortex.in/invocations   # the live model
+
+jobs:
+  # ---------------------------------------------------------------- 1. CI
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the packages
+        run: pip install -r requirements.txt
+
+      - name: Run the tests
+        run: pytest -v
+
+  # ---------------------------------------------------------------- 2. Train + register
+  train:
+    needs: test
+    if: github.event_name != 'pull_request'     # pull requests only run the tests
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      promoted: ${{ steps.train.outputs.promoted }}
+      model_version: ${{ steps.train.outputs.model_version }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the packages
+        run: pip install -r requirements.txt
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Open a tunnel to MLflow on EKS
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+          kubectl port-forward -n mlops svc/mlflow 5000:5000 > /dev/null 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/health && break; sleep 2; done
+
+      - name: Train, check the quality gate, register and promote
+        id: train
+        run: python src/train.py
+
+  # ---------------------------------------------------------------- 3. Build + push
+  build:
+    needs: train
+    if: needs.train.outputs.promoted == 'true'  # only a new champion is shipped
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      VERSION: ${{ needs.train.outputs.model_version }}
+      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the packages
+        run: pip install -r requirements.txt
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Open a tunnel to MLflow on EKS
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+          kubectl port-forward -n mlops svc/mlflow 5000:5000 > /dev/null 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/health && break; sleep 2; done
+
+      - name: Generate the Dockerfile for the new model version
+        env:
+          MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+        run: mlflow models generate-dockerfile -m "models:/${MODEL_NAME}/${VERSION}" -d docker-build
+
+      - name: Build the Docker image
+        run: docker build -t "${IMAGE}:v${VERSION}" docker-build
+
+      - name: Smoke test the container
+        run: |
+          docker run -d --name wine-quality -p 5002:8080 "${IMAGE}:v${VERSION}"
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5002/ping && break; sleep 2; done
+          curl -sf -X POST http://127.0.0.1:5002/invocations \
+            -H "Content-Type: application/json" -d @request.json | tee response.json
+          grep -q predictions response.json
+
+      - name: Log in to Amazon ECR
+        run: |
+          # A 12-hour Docker password from the role's AWS credentials (no stored password)
+          aws ecr get-login-password --region "$REGION" | \
+            docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
+
+      - name: Push the image
+        run: |
+          docker tag "${IMAGE}:v${VERSION}" "${IMAGE}:latest"
+          docker push "${IMAGE}:v${VERSION}"
+          docker push "${IMAGE}:latest"
+
+  # ---------------------------------------------------------------- 4. Deploy (CD)
+  deploy:
+    needs: [train, build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model:v${{ needs.train.outputs.model_version }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Connect to the EKS cluster
+        run: aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+
+      - name: Deploy the new model version on KServe
+        run: |
+          # Use the image of the new model version instead of the one in the file
+          sed "s|image: .*|image: ${IMAGE}|" k8s/inferenceservice.yaml | kubectl apply -f -
+          # Wait until KServe has put the new image into the Deployment
+          for i in $(seq 1 60); do
+            CURRENT=$(kubectl get deployment wine-quality-predictor \
+              -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+            [ "$CURRENT" = "$IMAGE" ] && break
+            sleep 2
+          done
+          [ "$CURRENT" = "$IMAGE" ] || { echo "KServe did not update the Deployment"; exit 1; }
+          kubectl rollout status deployment/wine-quality-predictor --timeout=300s
+          kubectl wait --for=condition=Ready inferenceservice/wine-quality --timeout=300s
+
+      - name: Smoke test the live endpoint
+        run: |
+          # Through Route 53, the NLB and the HTTPS gateway, like any user of the model
+          for i in $(seq 1 30); do
+            curl -sf -X POST "$MODEL_URL" -H "Content-Type: application/json" \
+              -d @request.json -o response.json && break
+            sleep 10
+          done
+          cat response.json; echo
+          grep -q predictions response.json
+          echo "Deployed ${IMAGE} at ${MODEL_URL}" | tee -a "$GITHUB_STEP_SUMMARY"

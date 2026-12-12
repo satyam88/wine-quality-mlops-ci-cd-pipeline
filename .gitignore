@@ -1,0 +1,18 @@
+# Python virtual environment and caches
+venv/
+__pycache__/
+.pytest_cache/
+
+# Data downloaded from Kaggle by src/data.py (never in Git)
+data/
+
+# Local MLflow server files (Part 3)
+mlflow.db
+mlartifacts/
+
+# Created by the pipeline (Dockerfile + model files, smoke test answer)
+docker-build/
+response.json
+
+# macOS
+.DS_Store

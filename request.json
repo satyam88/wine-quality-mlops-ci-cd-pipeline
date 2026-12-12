@@ -1,0 +1,10 @@
+{
+  "dataframe_split": {
+    "columns": ["fixed_acidity", "volatile_acidity", "citric_acid", "residual_sugar", "chlorides",
+                "free_sulfur_dioxide", "total_sulfur_dioxide", "density", "pH", "sulphates", "alcohol"],
+    "data": [
+      [8.0, 1.18, 0.21, 1.9, 0.083, 14.0, 41.0, 0.99532, 3.34, 0.47, 10.5],
+      [11.5, 0.54, 0.71, 4.4, 0.124, 6.0, 15.0, 0.9984, 3.01, 0.83, 11.8]
+    ]
+  }
+}

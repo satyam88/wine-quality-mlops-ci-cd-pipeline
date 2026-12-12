@@ -1,0 +1,60 @@
+# Checks the live model for data drift every day (and on the "Run workflow" button).
+# The drift report goes to the Evidently UI on EKS; if the data has drifted,
+# the workflow starts the ML pipeline to retrain the model.
+name: Monitoring
+
+on:
+  schedule:
+    - cron: "0 7 * * *"                 # every day at 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  id-token: write                       # sign in to AWS with OIDC
+  contents: read
+  actions: write                        # start the ML pipeline workflow
+
+env:
+  CLUSTER: ${{ vars.EKS_CLUSTER }}
+  REGION: ${{ vars.AWS_REGION }}
+  PYTHONUNBUFFERED: "1"                 # print Python output right away, in order
+
+jobs:
+  drift-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the packages
+        run: pip install -r requirements.txt
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Open tunnels to the inference logger and Evidently on EKS
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+          kubectl port-forward svc/inference-logger 8090:80 > /dev/null 2>&1 &
+          kubectl port-forward -n mlops svc/evidently 8000:8000 > /dev/null 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/ > /dev/null && break; sleep 2; done
+
+      - name: Check the requests for data drift
+        id: monitor
+        run: python src/monitor.py
+
+      - name: Retrain when the data has drifted
+        if: steps.monitor.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run ml-pipeline.yml --ref "${{ github.ref_name }}"
+          echo "Data drift detected: started the ML pipeline" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,34 @@
+# The live model on KServe. The pipeline (deploy job) replaces the image
+# with the Docker image of the newest champion in Amazon ECR, e.g.
+#   <account>.dkr.ecr.<region>.amazonaws.com/wine-quality-model:v2
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: wine-quality
+spec:
+  predictor:
+    # Send every request and response to the inference logger
+    logger:
+      mode: all
+      url: http://inference-logger.default.svc.cluster.local
+    containers:
+      - name: kserve-container
+        image: wine-quality-model:latest
+        ports:
+          - containerPort: 8080
+            protocol: TCP
+        env:
+          - name: MLFLOW_MODELS_WORKERS
+            value: "2"
+        readinessProbe:
+          tcpSocket:          # ready when the server accepts connections on port 8080
+            port: 8080
+          initialDelaySeconds: 20
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            cpu: "1"
+            memory: 1Gi
