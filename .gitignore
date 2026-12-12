@@ -3,8 +3,8 @@ venv/
 __pycache__/
 .pytest_cache/
 
-# Data downloaded from Kaggle by src/data.py (never in Git)
-data/
+# Data downloaded from Kaggle by src/data.py (never in Git); the leading / keeps tests/data/
+/data/
 
 # Local MLflow server files (Part 3)
 mlflow.db
