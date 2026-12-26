@@ -43,6 +43,12 @@ Three gates protect the live model: the **unit tests and security scans**, the *
 
 ![The pipeline run in GitHub Actions](docs/screenshots/github-actions.jpg)
 
+## Docker images (Amazon ECR)
+
+Every promoted model becomes one image with its version as the tag. It is scanned before the push, and an SBOM is kept with the run.
+
+![Amazon ECR: images v1 and v2 of the wine model](docs/screenshots/ecr.jpg)
+
 ## Experiments and model registry (MLflow)
 
 Every training run is logged with its settings and scores. The best model is registered, and the alias `@champion` marks the version that is live.
