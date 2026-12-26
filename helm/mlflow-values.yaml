@@ -26,6 +26,9 @@ serverAllowedHosts:
   - mlflow.cloudcortex.in
   - localhost:5000
   - 127.0.0.1:5000
+# The MLflow web page may send its requests from this address (without it: "Request error" on the runs page)
+corsAllowedOrigins:
+  - https://mlflow.cloudcortex.in
 
 extraArgs:
   workers: "1"                         # one web worker fits in 1 GB

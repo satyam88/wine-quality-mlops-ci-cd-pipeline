@@ -1,13 +1,72 @@
-# Wine Quality MLOps Pipeline (Module 09)
+# Wine Quality: an end-to-end MLOps pipeline on Amazon EKS
 
-Predicts whether a red wine is **good** (quality 7 or higher) from 11 lab measurements
-(Kaggle: Red Wine Quality). GitHub Actions runs everything on an Amazon EKS cluster:
+[![Wine Model - Train and Deploy](https://github.com/satyam88/wine-quality-mlops-ci-cd-pipeline/actions/workflows/ml-pipeline.yml/badge.svg)](https://github.com/satyam88/wine-quality-mlops-ci-cd-pipeline/actions/workflows/ml-pipeline.yml)
+
+A machine learning model that is tested, trained, scanned, deployed, monitored and **retrained automatically**. One `git push` takes a code change through every step to a live HTTPS endpoint on Kubernetes. When the live data starts to look different from the training data, the pipeline retrains the model by itself.
+
+The model predicts whether a red wine is good (quality 7 or higher) from 11 lab measurements ([Kaggle data](https://www.kaggle.com/datasets/uciml/red-wine-quality-cortez-et-al-2009)). The wine is only the example; the platform around it is the project.
+
+| Area | Tools |
+|---|---|
+| CI/CD | GitHub Actions, OIDC sign-in to AWS (no stored cloud keys) |
+| Machine learning | scikit-learn, MLflow tracking and model registry (`@champion` / `@previous`) |
+| Kubernetes | Amazon EKS, KServe, Helm, Gateway API with Envoy Gateway, cert-manager |
+| Monitoring | Evidently AI (data drift), Prometheus, Grafana, alert rules |
+| Security | gitleaks, Bandit, pip-audit, Trivy (settings and image scan), SBOM, non-root containers |
+| AWS | EKS, ECR, Route 53, Network Load Balancer, IAM, EBS |
+
+## The pipeline
+
+```mermaid
+flowchart LR
+  P([git push]) --> C[Unit tests<br/>Security scans]
+  C --> A[1 EDA] --> B[2 Preprocessing] --> F[3 Feature<br/>engineering] --> S[4 Data split]
+  S --> T[5 Training] --> E[6 Evaluation] --> M[7 Model<br/>testing] --> W{8 Better than<br/>the champion?}
+  W -- no --> K([keep the live model])
+  W -- yes --> I[9 Build and scan image<br/>push to Amazon ECR] --> D[10 Deploy to<br/>Kubernetes] --> L[11 Test the<br/>live model]
+  L --> G[Evidently AI<br/>drift check] -- drift --> C
+```
+
+Three gates protect the live model: the **unit tests and security scans**, the **quality gate** on wines the model has never seen (ROC AUC of at least 0.80), and the **champion comparison**: a new model is deployed only if it beats the live one on the same test data.
+
+![The pipeline run in GitHub Actions](docs/screenshots/github-actions.jpg)
+
+## Experiments and model registry (MLflow)
+
+Every training run is logged with its settings and scores. The best model is registered, and the alias `@champion` marks the version that is live.
+
+![MLflow runs with validation and test scores](docs/screenshots/mlflow-runs.jpg)
+![MLflow model registry: version 2 is the champion](docs/screenshots/mlflow-registry.jpg)
+
+## Monitoring and automatic retraining
+
+The model's requests are compared with the training data, column by column (Kolmogorov-Smirnov test). If 30% or more of the columns have drifted, the pipeline starts again.
+
+![From live traffic to retraining](docs/images/fig_monitoring.png)
+
+**Evidently AI:** the first check found no drift in ordinary wines. After a batch of unusually strong wines, all 11 columns had drifted.
+
+![Evidently dashboard: from 0 to 11 drifted columns](docs/screenshots/evidently.jpg)
+
+**Grafana:** traffic, latency and errors from the gateway, next to the drift numbers from Evidently.
+
+![Grafana dashboard: the model and its data](docs/screenshots/grafana.jpg)
+
+## How a request reaches the model
+
+One load balancer and one HTTPS gateway serve the model and all tools, with one wildcard certificate from Let's Encrypt.
+
+![Request path through the Gateway API](docs/images/fig_request.png)
+
+## The three workflows
 
 | Workflow | Runs when | Does |
 |---|---|---|
-| **Platform Setup - EKS, MLflow, Monitoring** (`platform.yml`) | Run workflow button, push to `k8s/` or `helm/` | Installs with Helm: AWS Load Balancer Controller, Envoy Gateway (HTTPS), KServe, Prometheus + Grafana (kube-prometheus-stack), MLflow and Evidently (community charts, with a login) and the inference logger (own image: request log + Evidently drift on `/metrics`); points `*.cloudcortex.in` at the cluster |
+| **Platform Setup - EKS, MLflow, Monitoring** (`platform.yml`) | Run workflow button, push to `k8s/`, `helm/` or `inference-logger/` | Installs with Helm: AWS Load Balancer Controller, Envoy Gateway (HTTPS), KServe, Prometheus + Grafana (kube-prometheus-stack), MLflow and Evidently (community charts, with a login) and the inference logger (own image: request log + Evidently drift on `/metrics`); points `*.cloudcortex.in` at the cluster |
 | **Wine Model - Train and Deploy** (`ml-pipeline.yml`) | push to `src/`, `tests/`, ..., button, data drift | unit tests + security scans → 1 EDA → 2 preprocessing → 3 feature engineering → 4 data split → 5 training → 6 evaluation → 7 model testing → 8 select best model → 9 image to Amazon ECR → 10 deploy to Kubernetes → 11 test the live model |
 | **Monitoring** (`monitoring.yml`) | every day, button | Drift check of the logged requests, report to Evidently, starts `ml-pipeline.yml` on drift |
+
+> The cluster runs only for demos, so the addresses in this README are not always online.
 
 ## Project structure
 
@@ -51,7 +110,7 @@ wine-quality-mlops-ci-cd-pipeline/
 │   ├── monitor.py            # drift check -> Evidently
 │   └── send_traffic.py       # demo traffic for the live model
 ├── tests/                    # pytest tests + data/sample.csv
-├── docs/images/              # the pipeline diagrams of the course doc
+├── docs/                     # diagrams and screenshots
 ├── request.json              # two wines for the smoke tests
 ├── requirements.txt
 ├── pytest.ini
@@ -79,4 +138,4 @@ for s in eda preprocess features split train evaluate final_test select_model; d
    Tools (user `admin`, password `TOOLS_PASSWORD`): https://mlflow.cloudcortex.in, https://evidently.cloudcortex.in
    and https://grafana.cloudcortex.in (dashboard "Wine quality model")
 
-Delete everything after class: see the Module 09 document (Costs and Clean Up).
+The cluster costs about USD 0.40 per hour: delete it after the demo (first the model, the `mlops` namespace and the gateway, then `eksctl delete cluster -f k8s/eks-cluster.yaml`).
