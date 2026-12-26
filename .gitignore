@@ -16,3 +16,5 @@ response.json
 
 # macOS
 .DS_Store
+rendered/
+sbom.cdx.json

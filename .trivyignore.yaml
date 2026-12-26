@@ -1,0 +1,21 @@
+# Accepted findings of the Trivy settings scan (security job in ml-pipeline.yml).
+# Each one is limited to one file and says why it is accepted. Review this list when a chart changes.
+misconfigurations:
+  - id: KSV-0041
+    paths: ["monitoring.yaml"]
+    statement: >-
+      kube-prometheus-stack: the Prometheus operator, kube-state-metrics and Grafana's sidecar read
+      Secrets (TLS and scrape settings, metrics about Secrets, dashboards). Needed by design.
+  - id: KSV-0056
+    paths: ["monitoring.yaml"]
+    statement: >-
+      The Prometheus operator creates the Services and Endpoints of the Prometheus it manages.
+  - id: KSV-0114
+    paths: ["monitoring.yaml"]
+    statement: >-
+      The chart's admission job registers the webhooks that check PrometheusRules before they are saved.
+  - id: KSV-0109
+    paths: ["monitoring.yaml"]
+    statement: >-
+      Grafana's sidecar ConfigMap holds a script that reads the password from an environment
+      variable; the password itself is only in the Secret grafana-admin.

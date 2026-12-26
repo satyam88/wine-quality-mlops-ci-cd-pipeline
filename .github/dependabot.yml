@@ -1,0 +1,20 @@
+# Dependabot: every week GitHub checks requirements.txt and the actions in .github/workflows
+# for newer versions (security fixes first) and opens a pull request for each update.
+# The pull request runs the test and security jobs of ml-pipeline.yml before you merge it.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: pip
+    directory: /inference-logger
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -2,9 +2,11 @@
 #
 #   push to main / Run workflow button / data drift (monitoring.yml)
 #     -> test     pytest (also on pull requests)
+#     -> security secrets, code, dependencies, Kubernetes + Helm settings (also on pull requests)
 #     -> train    download the data, train, log + register in MLflow on EKS,
 #                 promote to @champion only if it beats the current champion
-#     -> build    Docker image of the new champion, smoke test, push to Amazon ECR
+#     -> build    Docker image of the new champion, smoke test, vulnerability scan,
+#                 SBOM, push to Amazon ECR
 #     -> deploy   update the KServe InferenceService on EKS, smoke test the live endpoint
 name: ML pipeline
 
@@ -25,6 +27,10 @@ on:
 concurrency:
   group: ml-pipeline
   cancel-in-progress: false
+
+# Least privilege: jobs can only read the code unless they ask for more
+permissions:
+  contents: read
 
 env:
   CLUSTER: ${{ vars.EKS_CLUSTER }}
@@ -53,9 +59,63 @@ jobs:
       - name: Run the tests
         run: pytest -v
 
+  # ---------------------------------------------------------------- 1b. Security checks (DevSecOps)
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code (whole history, for the secret scan)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Secret scan (gitleaks)
+        # Every commit, not only the last one: a key that was committed and deleted is still in Git
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.30.1 git /repo --no-banner --redact
+
+      - name: Code scan (Bandit)
+        # Unsafe Python: eval, shell=True, hard-coded passwords, ... (-ll = medium and high)
+        run: |
+          pip install bandit==1.9.4
+          bandit -r src inference-logger -ll
+
+      - name: Dependency scan (pip-audit)
+        # Known vulnerabilities (CVEs) in the packages of requirements.txt
+        run: |
+          pip install pip-audit==2.10.1
+          # Accepted, no fix released yet: pillow (comes with matplotlib) crashes on a crafted TIFF
+          # image in ImageMath; this project opens no images. Remove it when a fix is out.
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
+          pip-audit -r inference-logger/requirements.txt
+
+      - name: Kubernetes and Helm settings scan (Trivy)
+        # helm template turns our values files into the real Kubernetes objects, then Trivy
+        # checks them all: root user, writable root filesystem, privilege escalation, ...
+        run: |
+          helm repo add community-charts https://community-charts.github.io/helm-charts
+          helm repo add bjw-s https://bjw-s-labs.github.io/helm-charts
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          mkdir rendered
+          helm template monitoring prometheus-community/kube-prometheus-stack --version 96.2.1 \
+            -n monitoring -f helm/monitoring-values.yaml > rendered/monitoring.yaml
+          helm template mlflow community-charts/mlflow --version 1.11.7 -n mlops \
+            -f helm/mlflow-values.yaml > rendered/mlflow.yaml
+          helm template evidently bjw-s/app-template --version 5.4.0 -n mlops \
+            -f helm/evidently-values.yaml > rendered/evidently.yaml
+          helm template inference-logger bjw-s/app-template --version 5.4.0 \
+            -f helm/inference-logger-values.yaml > rendered/inference-logger.yaml
+          cp k8s/*.yaml .trivyignore.yaml rendered/
+          # .trivyignore.yaml: the accepted findings, each with its reason
+          docker run --rm -v "$PWD/rendered:/src" aquasec/trivy:0.77.0 config \
+            --severity HIGH,CRITICAL --ignorefile /src/.trivyignore.yaml --exit-code 1 /src
+
   # ---------------------------------------------------------------- 2. Train + register
   train:
-    needs: test
+    needs: [test, security]                     # both CI jobs must pass
     if: github.event_name != 'pull_request'     # pull requests only run the tests
     runs-on: ubuntu-latest
     permissions:
@@ -134,6 +194,19 @@ jobs:
           MLFLOW_TRACKING_URI: http://127.0.0.1:5000
         run: mlflow models generate-dockerfile -m "models:/${MODEL_NAME}/${VERSION}" -d docker-build
 
+      - name: Add security patches to the Dockerfile
+        # The generated image is based on python:3.12-slim. Without these lines Trivy finds
+        # HIGH vulnerabilities in Debian packages and in Python packages (including the old
+        # copies inside pip itself); pip is only needed while the image is built.
+        run: |
+          cat >> docker-build/Dockerfile <<'EOF'
+
+          RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
+              && pip install --no-cache-dir --upgrade setuptools msgpack urllib3 \
+              && rm -rf /usr/local/lib/python3.12/ensurepip/_bundled \
+              && python -m pip uninstall -y pip
+          EOF
+
       - name: Build the Docker image
         run: docker build -t "${IMAGE}:v${VERSION}" docker-build
 
@@ -144,6 +217,25 @@ jobs:
           curl -sf -X POST http://127.0.0.1:5002/invocations \
             -H "Content-Type: application/json" -d @request.json | tee response.json
           grep -q predictions response.json
+
+      - name: Scan the image for vulnerabilities (Trivy, the image gate)
+        # Stops the pipeline before the push if the image has a HIGH or CRITICAL
+        # vulnerability that already has a fix
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 \
+            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${IMAGE}:v${VERSION}"
+
+      - name: Make the SBOM (list of everything in the image)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/out" \
+            aquasec/trivy:0.77.0 image --format cyclonedx --output /out/sbom.cdx.json \
+            "${IMAGE}:v${VERSION}"
+
+      - name: Keep the SBOM with the run
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-wine-quality-model-v${{ env.VERSION }}
+          path: sbom.cdx.json
 
       - name: Log in to Amazon ECR
         run: |
