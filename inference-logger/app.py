@@ -15,6 +15,8 @@ from evidently import DataDefinition, Dataset, Report
 from evidently.presets import DataDriftPreset
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, generate_latest
 
+from request_log import predictions, wine_rows
+
 warnings.filterwarnings("ignore")
 LOG_FILE = os.getenv("LOG_FILE", "/data/inference-log.jsonl")
 REFERENCE = pd.read_csv(os.getenv("REFERENCE_FILE", "/app/reference.csv"))   # the training data
@@ -52,17 +54,10 @@ def update_metrics():
             return
         last_check = time.time()
         records = read_log()
-        frames, predictions = [], []
-        for r in records:
-            if r["type"].endswith("request"):
-                req = r["body"]["dataframe_split"]
-                frames.append(pd.DataFrame(req["data"], columns=req["columns"]))
-            elif r["body"] and "predictions" in r["body"]:
-                predictions.extend(r["body"]["predictions"])
-        if predictions:
-            latest = predictions[-LAST_ROWS:]
+        latest = predictions(records)[-LAST_ROWS:]
+        if latest:
             good_share.set(sum(latest) / len(latest))
-        current = pd.concat(frames, ignore_index=True).tail(LAST_ROWS)[FEATURES] if frames else pd.DataFrame()
+        current = wine_rows(records, FEATURES).tail(LAST_ROWS)
         rows_checked.set(len(current))
         if len(current) < MIN_ROWS:
             return
@@ -78,6 +73,13 @@ def update_metrics():
                 column_p_value.labels(metric["config"]["column"]).set(metric["value"])
 
 
+def read_json(body):
+    try:
+        return json.loads(body)
+    except ValueError:                   # empty or not JSON, e.g. somebody opened the address in a browser
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -85,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
             "id": self.headers.get("ce-id"),
             "type": self.headers.get("ce-type"),
             "time": self.headers.get("ce-time"),
-            "body": json.loads(body) if body else None,
+            "body": read_json(body),
         }
         with lock, open(LOG_FILE, "a") as f:
             f.write(json.dumps(record) + "\n")

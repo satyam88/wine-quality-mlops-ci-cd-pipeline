@@ -17,7 +17,7 @@ RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt \
     && rm -rf /usr/local/lib/python3.12/ensurepip/_bundled \
     && python -m pip uninstall -y pip
-COPY inference-logger/app.py .
+COPY inference-logger/app.py src/request_log.py ./
 COPY --from=reference /build/reference.csv .
 ENV PYTHONUNBUFFERED=1 HOME=/tmp
 USER 1000

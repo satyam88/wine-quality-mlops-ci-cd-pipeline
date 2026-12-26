@@ -20,6 +20,7 @@ on:
       - "k8s/grafana-dashboard.yaml"
       - "helm/**"
       - "inference-logger/**"
+      - "src/request_log.py"
       - ".github/workflows/platform.yml"
 
 permissions:

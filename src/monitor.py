@@ -4,7 +4,6 @@
 import json
 import os
 
-import pandas as pd
 import requests
 from evidently import DataDefinition, Dataset, Report
 from evidently.presets import DataDriftPreset
@@ -13,6 +12,7 @@ from evidently.sdk.panels import counter_panel, line_plot_panel
 from evidently.ui.workspace import RemoteWorkspace
 
 from data import download, load_split, set_output
+from request_log import wine_rows
 
 LOGGER_URL = os.getenv("LOGGER_URL", "http://127.0.0.1:8090/")
 EVIDENTLY_URL = os.getenv("EVIDENTLY_URL", "http://127.0.0.1:8000")
@@ -22,15 +22,10 @@ MIN_ROWS = 50        # fewer rows than this: not enough traffic to judge
 DRIFT_LIMIT = 0.3    # retrain when 30% or more of the columns have drifted
 
 
-def read_logged_requests():
+def read_logged_requests(features):
     """The inference logger stores every request KServe served (JSON Lines)."""
     lines = requests.get(LOGGER_URL, timeout=30).text.splitlines()
-    batches = []
-    for record in map(json.loads, lines):
-        if record["type"].endswith("request"):
-            req = record["body"]["dataframe_split"]
-            batches.append(pd.DataFrame(req["data"], columns=req["columns"]))
-    return pd.concat(batches, ignore_index=True) if batches else pd.DataFrame()
+    return wine_rows([json.loads(line) for line in lines], features)
 
 
 def get_project(ws):
@@ -58,12 +53,12 @@ def main():
     X_train, _, _, _ = load_split()          # the "normal" the model was trained on
     features = list(X_train.columns)
 
-    logged = read_logged_requests()
+    logged = read_logged_requests(features)
     if len(logged) < MIN_ROWS:
         print(f"Only {len(logged)} logged rows: not enough traffic to check for drift")
         set_output("drift", "false")
         return
-    current = logged.tail(LAST_ROWS)[features]
+    current = logged.tail(LAST_ROWS)
 
     definition = DataDefinition(numerical_columns=features)
     # ks = Kolmogorov-Smirnov test: a column has drifted when its p-value is below 0.05
