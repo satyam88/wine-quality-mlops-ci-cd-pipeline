@@ -42,4 +42,4 @@ managedNodeGroups:
     desiredCapacity: 2
     minSize: 2
     maxSize: 3
-    volumeSize: 30
+    volumeSize: 20
