@@ -35,9 +35,8 @@ flowchart TB
     direction LR
     I[9 Build image, push to ECR] --> D[10 Deploy to Kubernetes] --> L[11 Test the live model]
   end
-  MON["Evidently AI: drift check on the live requests"]
+  MON["Evidently AI: drift check on the live requests<br/>30% or more of the columns drifted: the pipeline starts again"]
   CHECK --> DATA --> MODEL --> RELEASE --> MON
-  MON -- "drift: retrain" --> CHECK
 ```
 
 Three gates protect the live model: the **unit tests and security scans**, the **quality gate** on wines the model has never seen (ROC AUC of at least 0.80), and the **champion comparison**: a new model is deployed only if it beats the live one on the same test data.
