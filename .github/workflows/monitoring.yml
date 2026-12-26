@@ -1,6 +1,6 @@
 # Checks the live model for data drift every day (and on the "Run workflow" button).
 # The drift report goes to the Evidently UI on EKS; if the data has drifted,
-# the workflow starts the ML pipeline to retrain the model.
+# the workflow starts "Wine Model - Train and Deploy" to retrain the model.
 name: Monitoring
 
 on:
@@ -11,7 +11,7 @@ on:
 permissions:
   id-token: write                       # sign in to AWS with OIDC
   contents: read
-  actions: write                        # start the ML pipeline workflow
+  actions: write                        # start the training workflow
 
 env:
   CLUSTER: ${{ vars.EKS_CLUSTER }}
@@ -57,4 +57,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run ml-pipeline.yml --ref "${{ github.ref_name }}"
-          echo "Data drift detected: started the ML pipeline" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Data drift detected: started the retraining" | tee -a "$GITHUB_STEP_SUMMARY"

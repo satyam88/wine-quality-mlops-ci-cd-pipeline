@@ -18,3 +18,6 @@ response.json
 .DS_Store
 rendered/
 sbom.cdx.json
+
+# Charts made by src/eda.py
+/reports/

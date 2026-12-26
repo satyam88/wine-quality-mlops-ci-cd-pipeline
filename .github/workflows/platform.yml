@@ -3,7 +3,7 @@
 #   MLflow, Evidently UI and the inference logger (our own image), and the DNS names:
 #   https://wine-quality.cloudcortex.in   https://mlflow.cloudcortex.in   https://evidently.cloudcortex.in
 #   https://grafana.cloudcortex.in
-name: Platform
+name: Platform Setup - EKS, MLflow, Monitoring
 
 on:
   workflow_dispatch:                    # "Run workflow" button in the Actions tab
@@ -73,6 +73,10 @@ jobs:
             -n envoy-gateway-system --create-namespace --wait
           kubectl apply -f k8s/gatewayclass.yaml
           kubectl create namespace kserve --dry-run=client -o yaml | kubectl apply -f -
+          # A pod gets its AWS role only when it starts. eksctl attaches cert-manager's role after its
+          # pods have started, so restart it: now it may write the DNS-01 record into Route 53
+          kubectl rollout restart deployment cert-manager -n cert-manager
+          kubectl rollout status deployment cert-manager -n cert-manager --timeout=180s
           kubectl apply -f k8s/gateway.yaml -f k8s/certificate.yaml
 
       - name: KServe

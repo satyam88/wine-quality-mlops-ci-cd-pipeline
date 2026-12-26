@@ -1,14 +1,14 @@
-# The ML pipeline for the wine quality model
+# Build, train and deploy the wine quality model: one job per phase
 #
 #   push to main / Run workflow button / data drift (monitoring.yml)
-#     -> test     pytest (also on pull requests)
-#     -> security secrets, code, dependencies, Kubernetes + Helm settings (also on pull requests)
-#     -> train    download the data, train, log + register in MLflow on EKS,
-#                 promote to @champion only if it beats the current champion
-#     -> build    Docker image of the new champion, smoke test, vulnerability scan,
-#                 SBOM, push to Amazon ECR
-#     -> deploy   update the KServe InferenceService on EKS, smoke test the live endpoint
-name: ML pipeline
+#     -> unit tests + security scans                  (also on pull requests)
+#     -> 1 EDA -> 2 preprocessing -> 3 feature engineering -> 4 data split
+#     -> 5 training -> 6 evaluation -> 7 model testing -> 8 select the best model
+#     -> 9 build the Docker image and push it to Amazon ECR     (only for a new champion)
+#     -> 10 deploy to Kubernetes (KServe on EKS) -> 11 test the live model
+#
+# Every job is a new machine: the artifact "data" carries the files from one stage to the next.
+name: Wine Model - Train and Deploy
 
 on:
   push:
@@ -20,6 +20,7 @@ on:
       - "request.json"
       - "k8s/inferenceservice.yaml"
       - ".github/workflows/ml-pipeline.yml"
+      - ".github/actions/**"
   pull_request:
   workflow_dispatch:
 
@@ -40,27 +41,20 @@ env:
   MODEL_URL: https://wine-quality.cloudcortex.in/invocations   # the live model
 
 jobs:
-  # ---------------------------------------------------------------- 1. CI
+  # ---------------------------------------------------------------- Checks (also on pull requests)
   test:
+    name: Unit tests
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the code
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install the packages
-        run: pip install -r requirements.txt
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
 
       - name: Run the tests
         run: pytest -v
 
-  # ---------------------------------------------------------------- 1b. Security checks (DevSecOps)
+  # ---------------------------------------------------------------- Security scans (DevSecOps)
   security:
+    name: Security scans
     runs-on: ubuntu-latest
     steps:
       - name: Check out the code (whole history, for the secret scan)
@@ -113,81 +107,263 @@ jobs:
           docker run --rm -v "$PWD/rendered:/src" aquasec/trivy:0.77.0 config \
             --severity HIGH,CRITICAL --ignorefile /src/.trivyignore.yaml --exit-code 1 /src
 
-  # ---------------------------------------------------------------- 2. Train + register
+  # ---------------------------------------------------------------- 1 EDA
+  eda:
+    name: 1 EDA
+    needs: [test, security]                     # both checks must pass
+    if: github.event_name != 'pull_request'     # pull requests only run the checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+        with:
+          only: pandas numpy scikit-learn matplotlib requests
+
+      - name: Explore the raw data
+        run: python src/eda.py
+
+      - name: Keep the EDA charts with the run
+        uses: actions/upload-artifact@v7
+        with:
+          name: eda-charts
+          path: reports/eda.png
+
+      - name: Pass the files on to the next stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: data
+          path: data
+          overwrite: true
+          retention-days: 3
+
+  # ---------------------------------------------------------------- 2 Preprocessing
+  preprocess:
+    name: 2 Preprocessing
+    needs: eda
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+        with:
+          only: pandas numpy scikit-learn matplotlib requests
+
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
+        with:
+          name: data
+          path: data
+
+      - name: Clean the data
+        run: python src/preprocess.py
+
+      - name: Pass the files on to the next stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: data
+          path: data
+          overwrite: true
+          retention-days: 3
+
+  # ---------------------------------------------------------------- 3 Feature engineering
+  features:
+    name: 3 Feature engineering
+    needs: preprocess
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+        with:
+          only: pandas numpy scikit-learn matplotlib requests
+
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
+        with:
+          name: data
+          path: data
+
+      - name: Make the new features
+        run: python src/features.py
+
+      - name: Pass the files on to the next stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: data
+          path: data
+          overwrite: true
+          retention-days: 3
+
+  # ---------------------------------------------------------------- 4 Data split
+  split:
+    name: 4 Data split
+    needs: features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+        with:
+          only: pandas numpy scikit-learn matplotlib requests
+
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
+        with:
+          name: data
+          path: data
+
+      - name: Split into train, validation and test
+        run: python src/split.py
+
+      - name: Pass the files on to the next stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: data
+          path: data
+          overwrite: true
+          retention-days: 3
+
+  # ---------------------------------------------------------------- 5 Training
   train:
-    needs: [test, security]                     # both CI jobs must pass
-    if: github.event_name != 'pull_request'     # pull requests only run the tests
+    name: 5 Training
+    needs: split
     runs-on: ubuntu-latest
     permissions:
-      id-token: write
+      id-token: write                 # sign in to AWS with OIDC
       contents: read
-    outputs:
-      promoted: ${{ steps.train.outputs.promoted }}
-      model_version: ${{ steps.train.outputs.model_version }}
     steps:
-      - name: Check out the code
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+      - uses: ./.github/actions/mlflow-tunnel
         with:
-          python-version: "3.12"
-          cache: pip
+          role: ${{ secrets.AWS_ROLE_ARN }}
+          region: ${{ vars.AWS_REGION }}
+          cluster: ${{ vars.EKS_CLUSTER }}
 
-      - name: Install the packages
-        run: pip install -r requirements.txt
-
-      - name: Sign in to AWS
-        uses: aws-actions/configure-aws-credentials@v6
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
+          name: data
+          path: data
 
-      - name: Open a tunnel to MLflow on EKS
-        run: |
-          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
-          kubectl port-forward -n mlops svc/mlflow 5000:5000 > /dev/null 2>&1 &
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/health && break; sleep 2; done
-
-      - name: Train, check the quality gate, register and promote
-        id: train
+      - name: Train 4 models and log them to MLflow
         run: python src/train.py
 
-  # ---------------------------------------------------------------- 3. Build + push
-  build:
+      - name: Pass the files on to the next stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: data
+          path: data
+          overwrite: true
+          retention-days: 3
+
+  # ---------------------------------------------------------------- 6 Evaluation
+  evaluate:
+    name: 6 Evaluation
     needs: train
-    if: needs.train.outputs.promoted == 'true'  # only a new champion is shipped
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write                 # sign in to AWS with OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+      - uses: ./.github/actions/mlflow-tunnel
+        with:
+          role: ${{ secrets.AWS_ROLE_ARN }}
+          region: ${{ vars.AWS_REGION }}
+          cluster: ${{ vars.EKS_CLUSTER }}
+
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
+        with:
+          name: data
+          path: data
+
+      - name: Compare the models on the validation data
+        run: python src/evaluate.py
+
+      - name: Pass the files on to the next stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: data
+          path: data
+          overwrite: true
+          retention-days: 3
+
+  # ---------------------------------------------------------------- 7 Model testing
+  final-test:
+    name: 7 Model testing
+    needs: evaluate
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write                 # sign in to AWS with OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+      - uses: ./.github/actions/mlflow-tunnel
+        with:
+          role: ${{ secrets.AWS_ROLE_ARN }}
+          region: ${{ vars.AWS_REGION }}
+          cluster: ${{ vars.EKS_CLUSTER }}
+
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
+        with:
+          name: data
+          path: data
+
+      - name: Test the best candidate on unseen data (quality gate)
+        run: python src/final_test.py
+
+  # ---------------------------------------------------------------- 8 Select best model
+  select:
+    name: 8 Select best model
+    needs: final-test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write                 # sign in to AWS with OIDC
+      contents: read
+    outputs:
+      promoted: ${{ steps.select.outputs.promoted }}
+      model_version: ${{ steps.select.outputs.model_version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+      - uses: ./.github/actions/mlflow-tunnel
+        with:
+          role: ${{ secrets.AWS_ROLE_ARN }}
+          region: ${{ vars.AWS_REGION }}
+          cluster: ${{ vars.EKS_CLUSTER }}
+
+      - name: Get the files of the earlier stages
+        uses: actions/download-artifact@v8
+        with:
+          name: data
+          path: data
+
+      - name: Compare with the champion and register the winner
+        id: select
+        run: python src/select_model.py
+
+  # ---------------------------------------------------------------- 9 Build image and push to ECR
+  build:
+    name: 9 Build image and push to ECR
+    needs: select
+    if: needs.select.outputs.promoted == 'true'  # only a new champion is shipped
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     env:
-      VERSION: ${{ needs.train.outputs.model_version }}
+      VERSION: ${{ needs.select.outputs.model_version }}
       IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model
     steps:
-      - name: Check out the code
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-setup
+      - uses: ./.github/actions/mlflow-tunnel
         with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install the packages
-        run: pip install -r requirements.txt
-
-      - name: Sign in to AWS
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Open a tunnel to MLflow on EKS
-        run: |
-          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
-          kubectl port-forward -n mlops svc/mlflow 5000:5000 > /dev/null 2>&1 &
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/health && break; sleep 2; done
+          role: ${{ secrets.AWS_ROLE_ARN }}
+          region: ${{ vars.AWS_REGION }}
+          cluster: ${{ vars.EKS_CLUSTER }}
 
       - name: Generate the Dockerfile for the new model version
         env:
@@ -243,21 +419,22 @@ jobs:
           aws ecr get-login-password --region "$REGION" | \
             docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
 
-      - name: Push the image
+      - name: Push the image to Amazon ECR
         run: |
           docker tag "${IMAGE}:v${VERSION}" "${IMAGE}:latest"
           docker push "${IMAGE}:v${VERSION}"
           docker push "${IMAGE}:latest"
 
-  # ---------------------------------------------------------------- 4. Deploy (CD)
+  # ---------------------------------------------------------------- 10 Deploy to Kubernetes
   deploy:
-    needs: [train, build]
+    name: 10 Deploy to Kubernetes
+    needs: [select, build]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     env:
-      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model:v${{ needs.train.outputs.model_version }}
+      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model:v${{ needs.select.outputs.model_version }}
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
@@ -286,6 +463,16 @@ jobs:
           kubectl rollout status deployment/wine-quality-predictor --timeout=300s
           kubectl wait --for=condition=Ready inferenceservice/wine-quality --timeout=300s
 
+  # ---------------------------------------------------------------- 11 Test the live model
+  live-test:
+    name: 11 Test the live model
+    needs: [select, deploy]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.select.outputs.model_version }}
+    steps:
+      - uses: actions/checkout@v7
+
       - name: Smoke test the live endpoint
         run: |
           # Through Route 53, the NLB and the HTTPS gateway, like any user of the model
@@ -296,4 +483,4 @@ jobs:
           done
           cat response.json; echo
           grep -q predictions response.json
-          echo "Deployed ${IMAGE} at ${MODEL_URL}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Version ${VERSION} is live at ${MODEL_URL}" | tee -a "$GITHUB_STEP_SUMMARY"

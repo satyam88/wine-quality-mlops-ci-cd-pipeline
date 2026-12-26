@@ -1,0 +1,26 @@
+# Used by the pipeline jobs: Python 3.12 + the packages of requirements.txt
+name: Set up Python and the packages
+description: Python 3.12 with a pip cache, then all packages or only the ones for data work
+inputs:
+  only:
+    description: Package names to install (default is all of requirements.txt)
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+        cache: pip
+
+    - name: Install the packages
+      shell: bash
+      env:
+        ONLY: ${{ inputs.only }}
+      run: |
+        if [ -z "$ONLY" ]; then
+          pip install -q -r requirements.txt
+        else
+          # the same pinned versions, but only the packages this job needs
+          pip install -q $(grep -E "^(${ONLY// /|})==" requirements.txt)
+        fi
