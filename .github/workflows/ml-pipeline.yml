@@ -1,13 +1,13 @@
-# Build, train and deploy the wine quality model: one job per phase
+# Train, build and deploy the wine quality model: GitHub Actions + Airflow
 #
 #   push to main / Run workflow button / data drift (monitoring.yml)
 #     -> unit tests + security scans                  (also on pull requests)
-#     -> 1 EDA -> 2 preprocessing -> 3 feature engineering -> 4 data split
-#     -> 5 training -> 6 evaluation -> 7 model testing -> 8 select the best model
+#     -> training image (Python + the stage scripts) to Amazon ECR
+#     -> Airflow DAG on EKS, one pod per stage (airflow/dags/wine_quality_training.py):
+#          1 EDA -> 2 preprocessing -> 3 feature engineering -> 4 data split
+#          -> 5 training -> 6 evaluation -> 7 model testing -> 8 select the best model
 #     -> 9 build the Docker image and push it to Amazon ECR     (only for a new champion)
 #     -> 10 deploy to Kubernetes (KServe on EKS) -> 11 test the live model
-#
-# Every job is a new machine: the artifact "data" carries the files from one stage to the next.
 name: Wine Model - Train and Deploy
 
 on:
@@ -16,6 +16,7 @@ on:
     paths:
       - "src/**"
       - "tests/**"
+      - "airflow/**"
       - "requirements.txt"
       - "request.json"
       - "k8s/inferenceservice.yaml"
@@ -52,6 +53,11 @@ jobs:
       - name: Run the tests
         run: pytest -v
 
+      - name: Check that Airflow can read the DAG
+        run: |
+          docker run --rm -v "$PWD/airflow/dags:/dags:ro" apache/airflow:3.2.2 \
+            python /dags/wine_quality_training.py
+
   # ---------------------------------------------------------------- Security scans (DevSecOps)
   security:
     name: Security scans
@@ -75,7 +81,7 @@ jobs:
         # Unsafe Python: eval, shell=True, hard-coded passwords, ... (-ll = medium and high)
         run: |
           pip install bandit==1.9.4
-          bandit -r src inference-logger -ll
+          bandit -r src airflow inference-logger -ll
 
       - name: Dependency scan (pip-audit)
         # Known vulnerabilities (CVEs) in the packages of requirements.txt
@@ -93,6 +99,7 @@ jobs:
           helm repo add community-charts https://community-charts.github.io/helm-charts
           helm repo add bjw-s https://bjw-s-labs.github.io/helm-charts
           helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo add apache-airflow https://airflow.apache.org
           mkdir rendered
           helm template monitoring prometheus-community/kube-prometheus-stack --version 96.2.1 \
             -n monitoring -f helm/monitoring-values.yaml > rendered/monitoring.yaml
@@ -102,259 +109,99 @@ jobs:
             -f helm/evidently-values.yaml > rendered/evidently.yaml
           helm template inference-logger bjw-s/app-template --version 5.4.0 \
             -f helm/inference-logger-values.yaml > rendered/inference-logger.yaml
+          helm template airflow apache-airflow/airflow --version 1.22.0 -n airflow \
+            -f helm/airflow-values.yaml > rendered/airflow-chart.yaml
           cp k8s/*.yaml .trivyignore.yaml rendered/
           # .trivyignore.yaml: the accepted findings, each with its reason
           docker run --rm -v "$PWD/rendered:/src" aquasec/trivy:0.77.0 config \
             --severity HIGH,CRITICAL --ignorefile /src/.trivyignore.yaml --exit-code 1 /src
 
-  # ---------------------------------------------------------------- 1 EDA
-  eda:
-    name: 1 EDA
+  # ---------------------------------------------------------------- Training image for Airflow
+  training-image:
+    name: Build training image
     needs: [test, security]                     # both checks must pass
     if: github.event_name != 'pull_request'     # pull requests only run the checks
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-        with:
-          only: pandas numpy scikit-learn matplotlib requests
-
-      - name: Explore the raw data
-        run: python src/eda.py
-
-      - name: Keep the EDA charts with the run
-        uses: actions/upload-artifact@v7
-        with:
-          name: eda-charts
-          path: reports/eda.png
-
-      - name: Pass the files on to the next stage
-        uses: actions/upload-artifact@v7
-        with:
-          name: data
-          path: data
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------- 2 Preprocessing
-  preprocess:
-    name: 2 Preprocessing
-    needs: eda
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-        with:
-          only: pandas numpy scikit-learn matplotlib requests
-
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
-        with:
-          name: data
-          path: data
-
-      - name: Clean the data
-        run: python src/preprocess.py
-
-      - name: Pass the files on to the next stage
-        uses: actions/upload-artifact@v7
-        with:
-          name: data
-          path: data
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------- 3 Feature engineering
-  features:
-    name: 3 Feature engineering
-    needs: preprocess
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-        with:
-          only: pandas numpy scikit-learn matplotlib requests
-
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
-        with:
-          name: data
-          path: data
-
-      - name: Make the new features
-        run: python src/features.py
-
-      - name: Pass the files on to the next stage
-        uses: actions/upload-artifact@v7
-        with:
-          name: data
-          path: data
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------- 4 Data split
-  split:
-    name: 4 Data split
-    needs: features
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-        with:
-          only: pandas numpy scikit-learn matplotlib requests
-
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
-        with:
-          name: data
-          path: data
-
-      - name: Split into train, validation and test
-        run: python src/split.py
-
-      - name: Pass the files on to the next stage
-        uses: actions/upload-artifact@v7
-        with:
-          name: data
-          path: data
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------- 5 Training
-  train:
-    name: 5 Training
-    needs: split
-    runs-on: ubuntu-latest
     permissions:
       id-token: write                 # sign in to AWS with OIDC
       contents: read
+    env:
+      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-training:${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-      - uses: ./.github/actions/mlflow-tunnel
+
+      - name: Build the image with the stage scripts
+        run: docker build -f airflow/Dockerfile -t "$IMAGE" .
+
+      - name: Scan the image for vulnerabilities (Trivy, the image gate)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 \
+            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
         with:
-          role: ${{ secrets.AWS_ROLE_ARN }}
-          region: ${{ vars.AWS_REGION }}
-          cluster: ${{ vars.EKS_CLUSTER }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
-        with:
-          name: data
-          path: data
+      - name: Push the image to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "$REGION" | \
+            docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
+          docker push "$IMAGE"
 
-      - name: Train 4 models and log them to MLflow
-        run: python src/train.py
-
-      - name: Pass the files on to the next stage
-        uses: actions/upload-artifact@v7
-        with:
-          name: data
-          path: data
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------- 6 Evaluation
-  evaluate:
-    name: 6 Evaluation
-    needs: train
+  # ---------------------------------------------------------------- 1-8 on Airflow
+  airflow:
+    name: 1-8 Airflow DAG, EDA to best model
+    needs: training-image
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write                 # sign in to AWS with OIDC
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-      - uses: ./.github/actions/mlflow-tunnel
-        with:
-          role: ${{ secrets.AWS_ROLE_ARN }}
-          region: ${{ vars.AWS_REGION }}
-          cluster: ${{ vars.EKS_CLUSTER }}
-
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
-        with:
-          name: data
-          path: data
-
-      - name: Compare the models on the validation data
-        run: python src/evaluate.py
-
-      - name: Pass the files on to the next stage
-        uses: actions/upload-artifact@v7
-        with:
-          name: data
-          path: data
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------- 7 Model testing
-  final-test:
-    name: 7 Model testing
-    needs: evaluate
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write                 # sign in to AWS with OIDC
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-setup
-      - uses: ./.github/actions/mlflow-tunnel
-        with:
-          role: ${{ secrets.AWS_ROLE_ARN }}
-          region: ${{ vars.AWS_REGION }}
-          cluster: ${{ vars.EKS_CLUSTER }}
-
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
-        with:
-          name: data
-          path: data
-
-      - name: Test the best candidate on unseen data (quality gate)
-        run: python src/final_test.py
-
-  # ---------------------------------------------------------------- 8 Select best model
-  select:
-    name: 8 Select best model
-    needs: final-test
-    runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       id-token: write                 # sign in to AWS with OIDC
       contents: read
     outputs:
-      promoted: ${{ steps.select.outputs.promoted }}
-      model_version: ${{ steps.select.outputs.model_version }}
+      promoted: ${{ steps.dag.outputs.promoted }}
+      model_version: ${{ steps.dag.outputs.model_version }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-setup
-      - uses: ./.github/actions/mlflow-tunnel
         with:
-          role: ${{ secrets.AWS_ROLE_ARN }}
-          region: ${{ vars.AWS_REGION }}
-          cluster: ${{ vars.EKS_CLUSTER }}
+          only: requests
 
-      - name: Get the files of the earlier stages
-        uses: actions/download-artifact@v8
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
         with:
-          name: data
-          path: data
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Compare with the champion and register the winner
-        id: select
-        run: python src/select_model.py
+      - name: Open a tunnel to Airflow on EKS
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+          # The loop opens the tunnel again if it drops
+          nohup bash -c 'while true; do kubectl port-forward -n airflow svc/airflow-api-server 8080:8080; sleep 2; done' \
+            > /dev/null 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/api/v2/monitor/health && exit 0; sleep 2; done
+          echo "Airflow does not answer: is the platform installed?"; exit 1
+
+      - name: Start the DAG and wait for its result
+        id: dag
+        env:
+          AIRFLOW_PASSWORD: ${{ secrets.TOOLS_PASSWORD }}
+          IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-training:${{ github.sha }}
+          RUN_ID: github-${{ github.run_id }}-${{ github.run_attempt }}
+        run: python airflow/run_dag.py
 
   # ---------------------------------------------------------------- 9 Build image and push to ECR
   build:
     name: 9 Build image and push to ECR
-    needs: select
-    if: needs.select.outputs.promoted == 'true'  # only a new champion is shipped
+    needs: airflow
+    if: needs.airflow.outputs.promoted == 'true'  # only a new champion is shipped
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     env:
-      VERSION: ${{ needs.select.outputs.model_version }}
+      VERSION: ${{ needs.airflow.outputs.model_version }}
       IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model
     steps:
       - uses: actions/checkout@v7
@@ -428,13 +275,13 @@ jobs:
   # ---------------------------------------------------------------- 10 Deploy to Kubernetes
   deploy:
     name: 10 Deploy to Kubernetes
-    needs: [select, build]
+    needs: [airflow, build]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     env:
-      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model:v${{ needs.select.outputs.model_version }}
+      IMAGE: ${{ vars.ECR_REGISTRY }}/wine-quality-model:v${{ needs.airflow.outputs.model_version }}
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
@@ -466,10 +313,10 @@ jobs:
   # ---------------------------------------------------------------- 11 Test the live model
   live-test:
     name: 11 Test the live model
-    needs: [select, deploy]
+    needs: [airflow, deploy]
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ needs.select.outputs.model_version }}
+      VERSION: ${{ needs.airflow.outputs.model_version }}
     steps:
       - uses: actions/checkout@v7
 

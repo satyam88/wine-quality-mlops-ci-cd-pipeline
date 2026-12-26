@@ -1,8 +1,8 @@
 # Installs the MLOps platform on the EKS cluster with Helm (run once, and after changes):
 #   AWS Load Balancer Controller, Envoy Gateway + HTTPS gateway, KServe, Prometheus + Grafana,
-#   MLflow, Evidently UI and the inference logger (our own image), and the DNS names:
+#   Airflow, MLflow, Evidently UI and the inference logger (our own image), and the DNS names:
 #   https://wine-quality.cloudcortex.in   https://mlflow.cloudcortex.in   https://evidently.cloudcortex.in
-#   https://grafana.cloudcortex.in
+#   https://grafana.cloudcortex.in   https://airflow.cloudcortex.in
 name: Platform Setup - EKS, MLflow, Monitoring
 
 on:
@@ -18,6 +18,8 @@ on:
       - "k8s/monitors.yaml"
       - "k8s/alert-rules.yaml"
       - "k8s/grafana-dashboard.yaml"
+      - "k8s/airflow.yaml"
+      - "airflow/dags/**"
       - "helm/**"
       - "inference-logger/**"
       - "src/request_log.py"
@@ -124,6 +126,27 @@ jobs:
             --set controllers.main.containers.main.image.repository="$LOGGER_IMAGE" \
             --set controllers.main.containers.main.image.tag="${GITHUB_SHA::7}"
 
+      - name: Airflow
+        env:
+          TOOLS_PASSWORD: ${{ secrets.TOOLS_PASSWORD }}
+        run: |
+          helm repo add apache-airflow https://airflow.apache.org --force-update
+          kubectl create namespace airflow --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f k8s/airflow.yaml
+          # Airflow's login: admin / TOOLS_PASSWORD, and the DAG file for its pods
+          kubectl create secret generic airflow-admin -n airflow \
+            --from-literal=password="$TOOLS_PASSWORD" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create configmap airflow-dags -n airflow --from-file=airflow/dags \
+            --dry-run=client -o yaml | kubectl apply -f -
+          # No --wait: the database job runs after the pods are created, and they wait for it
+          helm upgrade --install airflow apache-airflow/airflow --version 1.22.0 \
+            -n airflow -f helm/airflow-values.yaml --timeout 10m
+          # A pod reads the DAG file only when it starts
+          kubectl rollout restart deployment/airflow-dag-processor statefulset/airflow-scheduler -n airflow
+          for d in statefulset/airflow-scheduler deployment/airflow-api-server deployment/airflow-dag-processor; do
+            kubectl rollout status "$d" -n airflow --timeout=300s
+          done
+
       - name: What Prometheus collects, alert rules and the Grafana dashboard
         run: kubectl apply -f k8s/monitors.yaml -f k8s/alert-rules.yaml -f k8s/grafana-dashboard.yaml
 
@@ -159,6 +182,6 @@ jobs:
 
       - name: Show what is running
         run: |
-          kubectl get pods -A | grep -E "NAMESPACE|mlops|kserve|envoy|inference-logger|load-balancer|cert-manager|monitoring"
+          kubectl get pods -A | grep -E "NAMESPACE|mlops|airflow|kserve|envoy|inference-logger|load-balancer|cert-manager|monitoring"
           kubectl get gateway -n kserve
           kubectl get httproute -A

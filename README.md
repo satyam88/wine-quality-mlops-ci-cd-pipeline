@@ -9,6 +9,7 @@ The model predicts whether a red wine is good (quality 7 or higher) from 11 lab 
 | Area | Tools |
 |---|---|
 | CI/CD | GitHub Actions, OIDC sign-in to AWS (no stored cloud keys) |
+| Orchestration | Apache Airflow 3 on EKS: one DAG, every ML stage in its own pod |
 | Machine learning | scikit-learn, MLflow tracking and model registry (`@champion` / `@previous`) |
 | Kubernetes | Amazon EKS, KServe, Helm, Gateway API with Envoy Gateway, cert-manager |
 | Monitoring | Evidently AI (data drift), Prometheus, Grafana, alert rules |
@@ -17,31 +18,15 @@ The model predicts whether a red wine is good (quality 7 or higher) from 11 lab 
 
 ## The pipeline
 
-```mermaid
-flowchart TB
-  subgraph CHECK["Checks: on every push and pull request"]
-    direction LR
-    C1[Unit tests] ~~~ C2[Security scans]
-  end
-  subgraph DATA["Data"]
-    direction LR
-    A[1 EDA] --> B[2 Preprocessing] --> F[3 Feature engineering] --> S[4 Data split]
-  end
-  subgraph MODEL["Model"]
-    direction LR
-    T[5 Training] --> E[6 Evaluation] --> M[7 Model testing] --> W[8 Select best model]
-  end
-  subgraph RELEASE["Release: only if the new model beats the live one"]
-    direction LR
-    I[9 Build image, push to ECR] --> D[10 Deploy to Kubernetes] --> L[11 Test the live model]
-  end
-  MON["Evidently AI: drift check on the live requests<br/>30% or more of the columns drifted: the pipeline starts again"]
-  CHECK --> DATA --> MODEL --> RELEASE --> MON
-```
+![GitHub Actions and the Airflow DAG](docs/images/fig_pipeline.png)
+
+GitHub Actions tests the code, builds the training image and starts the Airflow DAG through its REST API. The DAG runs the eight ML stages on the cluster and answers whether there is a new champion. Only then GitHub Actions builds the model image and deploys it. Evidently AI checks the live requests: when 30% or more of the columns have drifted, the pipeline starts again.
 
 Three gates protect the live model: the **unit tests and security scans**, the **quality gate** on wines the model has never seen (ROC AUC of at least 0.80), and the **champion comparison**: a new model is deployed only if it beats the live one on the same test data.
 
-![The pipeline run in GitHub Actions](docs/screenshots/github-actions.jpg)
+![The DAG in Airflow: eight stages, four runs, one stopped by the quality gate](docs/screenshots/airflow.jpg)
+
+Four runs of the DAG on a test cluster. In the third one the quality gate was set too high on purpose: the model test fails, and nothing is registered or deployed.
 
 ## Docker images (Amazon ECR)
 
@@ -80,8 +65,8 @@ One load balancer and one HTTPS gateway serve the model and all tools, with one 
 
 | Workflow | Runs when | Does |
 |---|---|---|
-| **Platform Setup - EKS, MLflow, Monitoring** (`platform.yml`) | Run workflow button, push to `k8s/`, `helm/` or `inference-logger/` | Installs with Helm: AWS Load Balancer Controller, Envoy Gateway (HTTPS), KServe, Prometheus + Grafana (kube-prometheus-stack), MLflow and Evidently (community charts, with a login) and the inference logger (own image: request log + Evidently drift on `/metrics`); points `*.cloudcortex.in` at the cluster |
-| **Wine Model - Train and Deploy** (`ml-pipeline.yml`) | push to `src/`, `tests/`, ..., button, data drift | unit tests + security scans → 1 EDA → 2 preprocessing → 3 feature engineering → 4 data split → 5 training → 6 evaluation → 7 model testing → 8 select best model → 9 image to Amazon ECR → 10 deploy to Kubernetes → 11 test the live model |
+| **Platform Setup - EKS, MLflow, Monitoring** (`platform.yml`) | Run workflow button, push to `k8s/`, `helm/` or `inference-logger/` | Installs with Helm: AWS Load Balancer Controller, Envoy Gateway (HTTPS), KServe, Prometheus + Grafana (kube-prometheus-stack), Airflow (official chart), MLflow and Evidently (community charts, with a login) and the inference logger (own image: request log + Evidently drift on `/metrics`); points `*.cloudcortex.in` at the cluster |
+| **Wine Model - Train and Deploy** (`ml-pipeline.yml`) | push to `src/`, `tests/`, ..., button, data drift | unit tests + security scans → training image to ECR → Airflow DAG: 1 EDA → 2 preprocessing → 3 feature engineering → 4 data split → 5 training → 6 evaluation → 7 model testing → 8 select best model → GitHub Actions: 9 image to Amazon ECR → 10 deploy to Kubernetes → 11 test the live model |
 | **Monitoring** (`monitoring.yml`) | every day, button | Drift check of the logged requests, report to Evidently, starts `ml-pipeline.yml` on drift |
 
 > The cluster runs only for demos, so the addresses in this README are not always online.
@@ -94,7 +79,7 @@ wine-quality-mlops-ci-cd-pipeline/
 │   ├── dependabot.yml        # weekly update pull requests (pip, actions)
 │   └── workflows/
 │       ├── platform.yml      # install the platform on EKS
-│       ├── ml-pipeline.yml   # one job per phase, from EDA to deployment
+│       ├── ml-pipeline.yml   # tests, Airflow DAG, deployment
 │       └── monitoring.yml    # drift check, retrain on drift
 ├── k8s/
 │   ├── eks-cluster.yaml      # demo EKS cluster (eksctl)
@@ -106,13 +91,20 @@ wine-quality-mlops-ci-cd-pipeline/
 │   ├── monitors.yaml         # what Prometheus collects (logger, Envoy)
 │   ├── alert-rules.yaml      # WineDataDrift, WineModelErrors, WineLoggerDown
 │   ├── grafana-dashboard.yaml  # dashboard "Wine quality model"
+│   ├── airflow.yaml          # Airflow: disk and address
 │   └── inferenceservice.yaml # the model on KServe
 ├── helm/                     # values for the Helm charts
 │   ├── kserve-values.yaml
 │   ├── mlflow-values.yaml            # community-charts/mlflow
 │   ├── evidently-values.yaml         # bjw-s/app-template
 │   ├── inference-logger-values.yaml  # bjw-s/app-template
+│   ├── airflow-values.yaml           # apache-airflow/airflow
 │   └── monitoring-values.yaml        # kube-prometheus-stack
+├── airflow/
+│   ├── dags/wine_quality_training.py  # the DAG: one task per stage
+│   ├── Dockerfile            # training image
+│   ├── run_stage.sh          # runs one stage in its pod
+│   └── run_dag.py            # used by GitHub Actions: start the DAG, wait, read the answer
 ├── inference-logger/         # the logger image: app.py, requirements.txt, Dockerfile
 ├── src/
 │   ├── data.py               # download + prepare the data
@@ -149,11 +141,11 @@ for s in eda preprocess features split train evaluate final_test select_model; d
 ## On EKS
 
 1. `eksctl create cluster -f k8s/eks-cluster.yaml`
-2. ECR repositories `wine-quality-model` and `inference-logger`, Route 53 zone, GitHub OIDC role + EKS access entry,
+2. ECR repositories `wine-quality-model`, `wine-quality-training` and `inference-logger`, Route 53 zone, GitHub OIDC role + EKS access entry,
    secrets `AWS_ROLE_ARN`, `TOOLS_PASSWORD`, variables `AWS_REGION`, `EKS_CLUSTER`, `ECR_REGISTRY`, `HOSTED_ZONE_ID`
-3. Push `platform.yml`, `helm/`, `k8s/`, `inference-logger/` and `src/data.py` first, wait for **Platform Setup**, then push the rest
+3. Push `platform.yml`, `helm/`, `k8s/`, `airflow/dags/`, `inference-logger/`, `src/data.py` and `src/request_log.py` first, wait for **Platform Setup**, then push the rest
 4. Model: https://wine-quality.cloudcortex.in/invocations
-   Tools (user `admin`, password `TOOLS_PASSWORD`): https://mlflow.cloudcortex.in, https://evidently.cloudcortex.in
+   Tools (user `admin`, password `TOOLS_PASSWORD`): https://airflow.cloudcortex.in, https://mlflow.cloudcortex.in, https://evidently.cloudcortex.in
    and https://grafana.cloudcortex.in (dashboard "Wine quality model")
 
-The cluster costs about USD 0.40 per hour: delete it after the demo (first the model, the `mlops` namespace and the gateway, then `eksctl delete cluster -f k8s/eks-cluster.yaml`).
+The cluster costs about USD 0.40 per hour: delete it after the demo (first the model, the `mlops` and `airflow` namespaces and the gateway, then `eksctl delete cluster -f k8s/eks-cluster.yaml`).

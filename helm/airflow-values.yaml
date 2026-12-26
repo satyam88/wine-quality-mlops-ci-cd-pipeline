@@ -1,0 +1,65 @@
+# Apache Airflow: official chart apache-airflow/airflow 1.22.0 (Airflow 3.2.2),
+# installed by platform.yml in namespace airflow.
+#   https://airflow.cloudcortex.in   (user admin, password = GitHub secret TOOLS_PASSWORD)
+# It runs stages 1-8 (airflow/dags/wine_quality_training.py), each stage in its own pod.
+
+# The scheduler starts the tasks itself: no Celery workers and no Redis needed.
+# The heavy work is done in the pods of the KubernetesPodOperator.
+executor: LocalExecutor
+
+config:
+  core:
+    dags_are_paused_at_creation: "False"   # ready to run right after the installation
+    load_examples: "False"
+
+# The DAG file comes from the ConfigMap airflow-dags (platform.yml makes it from airflow/dags)
+volumes:
+  - name: dags
+    configMap:
+      name: airflow-dags
+volumeMounts:
+  - name: dags
+    mountPath: /opt/airflow/dags/wine_quality_training.py
+    subPath: wine_quality_training.py
+    readOnly: true
+
+# The first user. The password comes from the Secret airflow-admin, not from this file
+createUserJob:
+  env:
+    - name: ADMIN_PASSWORD
+      valueFrom:
+        secretKeyRef: {name: airflow-admin, key: password}
+  args:
+    - bash
+    - -c
+    - >-
+      exec airflow users create -r Admin -u admin -e admin@example.com -f Wine -l Admin
+      -p "$ADMIN_PASSWORD"
+
+apiServer:                                 # web page + REST API
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+scheduler:
+  resources:
+    requests: {cpu: 100m, memory: 1Gi}
+    limits: {memory: 1536Mi}
+dagProcessor:
+  resources:
+    requests: {cpu: 50m, memory: 448Mi}
+    limits: {memory: 1Gi}
+triggerer:
+  enabled: false                           # only for deferrable tasks; we have none
+statsd:
+  enabled: false
+
+# Airflow's own database (which run did what). Only reachable inside the cluster
+postgresql:
+  primary:
+    persistence:
+      size: 2Gi
+    resources:
+      requests: {cpu: 25m, memory: 128Mi}
+logs:
+  persistence:
+    enabled: false

@@ -46,6 +46,8 @@ def main():
             model = build_model(params).fit(X, y)
             mlflow.log_params(params)
             mlflow.set_tag("git_commit", os.getenv("GITHUB_SHA", "local")[:7])
+            if os.path.exists("reports/eda.png"):
+                mlflow.log_artifact("reports/eda.png")     # the charts of stage 1, next to the model
             info = mlflow.sklearn.log_model(
                 model, name="model", input_example=X.head(3),
                 code_paths=["src/features.py"],        # the model needs add_features() when it is served

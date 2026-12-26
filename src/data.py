@@ -1,5 +1,6 @@
 # Download the Red Wine Quality data from Kaggle and prepare it for training
 import io
+import json
 import os
 import zipfile
 
@@ -39,10 +40,17 @@ def load_split(path=RAW):
 
 
 def set_output(name, value):
-    """Pass a value to later GitHub Actions steps and jobs (does nothing on a laptop)."""
+    """Pass a value on: to later GitHub Actions steps, or to Airflow (does nothing on a laptop)."""
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             f.write(f"{name}={value}\n")
+    if os.path.isdir("/airflow/xcom"):           # a pod of Airflow: the file becomes the task's XCom
+        path, values = "/airflow/xcom/return.json", {}
+        if os.path.exists(path):
+            with open(path) as f:
+                values = json.load(f)
+        with open(path, "w") as f:
+            json.dump({**values, name: value}, f)
 
 
 if __name__ == "__main__":

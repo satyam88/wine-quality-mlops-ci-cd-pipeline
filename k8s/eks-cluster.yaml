@@ -42,4 +42,4 @@ managedNodeGroups:
     desiredCapacity: 2
     minSize: 2
     maxSize: 3
-    volumeSize: 20
+    volumeSize: 30              # GB: the Airflow and training images need about 5 GB

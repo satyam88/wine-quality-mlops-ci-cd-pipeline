@@ -1,7 +1,7 @@
 # MLflow tracking server + model registry: community chart community-charts/mlflow 1.11.7,
 # installed by platform.yml in namespace mlops.
 #   https://mlflow.cloudcortex.in   (login: k8s/tools-auth.yaml)
-#   in the cluster: http://mlflow.mlops:5000   (the pipeline uses kubectl port-forward)
+#   in the cluster: http://mlflow.mlops:5000   (Airflow's pods; the image build uses kubectl port-forward)
 
 # The official MLflow image, same version as the client in requirements.txt
 image:
@@ -21,9 +21,10 @@ artifactRoot:
   proxiedArtifactStorage: true         # MLflow serves the model files itself over HTTP
   defaultArtifactsDestination: /mlflow/artifacts
 
-# Host names MLflow answers to: the public name and the port-forward
+# Host names MLflow answers to: the public name, the cluster name and the port-forward
 serverAllowedHosts:
   - mlflow.cloudcortex.in
+  - mlflow.mlops:5000                  # the training pods of Airflow
   - localhost:5000
   - 127.0.0.1:5000
 # The MLflow web page may send its requests from this address (without it: "Request error" on the runs page)
