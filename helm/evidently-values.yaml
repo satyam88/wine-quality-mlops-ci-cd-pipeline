@@ -1,0 +1,76 @@
+# Evidently UI (monitoring dashboard): community chart bjw-s/app-template 5.4.0,
+# installed by platform.yml in namespace mlops.
+#   https://evidently.cloudcortex.in   (login: k8s/tools-auth.yaml)
+#   in the cluster: http://evidently.mlops:8000   (src/monitor.py sends the drift reports here)
+fullnameOverride: evidently
+
+# Security (checked by Trivy in ml-pipeline.yml): not root, no extra rights
+defaultPodOptions:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000                      # the mounted folders are writable for user 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+controllers:
+  main:
+    strategy: Recreate
+    containers:
+      main:
+        # The image runs "evidently ui --host 0.0.0.0" with its workspace in /app/workspace
+        image:
+          repository: evidently/evidently-service
+          tag: "0.7.23"
+        probes:
+          readiness:
+            enabled: true
+            custom: true
+            spec:
+              tcpSocket:
+                port: 8000
+              initialDelaySeconds: 10
+              periodSeconds: 5
+        resources:
+          requests: {cpu: 100m, memory: 256Mi}
+          limits: {cpu: 500m, memory: 1Gi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true     # only the mounted folders are writable
+          capabilities:
+            drop: [ALL]
+        env:
+          HOME: /tmp                       # tools that write to ~ use the scratch space
+
+service:
+  main:
+    controller: main
+    ports:
+      http:
+        port: 8000
+
+persistence:
+  tmp:                                 # scratch space, because the root filesystem is read-only
+    type: emptyDir
+    globalMounts:
+      - path: /tmp
+  workspace:                           # 1 GB disk: projects and reports survive restarts
+    type: persistentVolumeClaim
+    accessMode: ReadWriteOnce
+    size: 1Gi
+    globalMounts:
+      - path: /app/workspace
+
+route:
+  main:                                # HTTPRoute on the HTTPS listener of our Gateway
+    hostnames:
+      - evidently.cloudcortex.in
+    parentRefs:
+      - name: kserve-ingress-gateway
+        namespace: kserve
+        sectionName: https
+    rules:
+      - backendRefs:
+          - identifier: main
+            port: 8000

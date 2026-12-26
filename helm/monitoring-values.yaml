@@ -1,0 +1,70 @@
+# Prometheus + Grafana: community chart prometheus-community/kube-prometheus-stack 96.2.1,
+# installed by platform.yml in namespace monitoring.
+#   https://grafana.cloudcortex.in    (Grafana's own login: admin / the GitHub secret TOOLS_PASSWORD)
+#   Prometheus stays private:  kubectl port-forward -n monitoring svc/monitoring-prometheus 9090:9090
+fullnameOverride: monitoring
+
+alertmanager:
+  enabled: false                       # alerts are shown in Grafana and Prometheus; nobody is paged
+
+nodeExporter:
+  enabled: false                       # node metrics need host access (Trivy KSV-0009/0010/0121);
+                                       # pod CPU and memory still come from the kubelet
+
+# EKS runs the control plane for us: Prometheus cannot reach these, so do not try (and do not alert)
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+defaultRules:
+  rules:
+    etcd: false
+    kubeControllerManager: false
+    kubeSchedulerAlerting: false
+    kubeProxy: false
+    alertmanager: false
+  disabled:
+    PrometheusNotConnectedToAlertmanagers: true   # we use no Alertmanager on purpose
+
+prometheus:
+  prometheusSpec:
+    # Use every ServiceMonitor, PodMonitor and PrometheusRule in the cluster, not only
+    # the ones installed by this chart (ours are in k8s/monitors.yaml and k8s/alert-rules.yaml)
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    scrapeInterval: 30s
+    retention: 7d                      # metrics are kept 7 days (in the pod: lost on restart)
+    resources:
+      requests: {cpu: 200m, memory: 512Mi}
+      limits: {memory: 1536Mi}
+
+grafana:
+  admin:
+    existingSecret: grafana-admin      # made by platform.yml from TOOLS_PASSWORD
+    userKey: admin-user
+    passwordKey: admin-password
+  grafana.ini:
+    server:
+      root_url: https://grafana.cloudcortex.in
+  route:
+    main:                              # HTTPRoute on the HTTPS listener of our Gateway
+      enabled: true
+      hostnames:
+        - grafana.cloudcortex.in
+      parentRefs:
+        - name: kserve-ingress-gateway
+          namespace: kserve
+          sectionName: https
+  sidecar:
+    dashboards:
+      enabled: true                    # loads every ConfigMap labelled grafana_dashboard: "1"
+      searchNamespace: ALL
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}

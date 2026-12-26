@@ -1,0 +1,20 @@
+# Login for the tool URLs (Envoy Gateway basic auth over HTTPS):
+#   https://mlflow.cloudcortex.in and https://evidently.cloudcortex.in ask for user admin
+#   and the password in the Secret tools-basic-auth (platform.yml makes it from the
+#   GitHub secret TOOLS_PASSWORD). The model URL stays open.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: tools-basic-auth
+  namespace: mlops
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: mlflow
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: evidently
+  basicAuth:
+    users:
+      name: tools-basic-auth         # Secret with the key .htpasswd

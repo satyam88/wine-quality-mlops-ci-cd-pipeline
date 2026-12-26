@@ -1,6 +1,8 @@
-# Installs the MLOps platform on the EKS cluster (run once, and again after k8s/ changes):
-#   AWS Load Balancer Controller, Envoy Gateway + HTTPS gateway, KServe,
-#   MLflow, Evidently UI and the inference logger, and https://wine-quality.cloudcortex.in
+# Installs the MLOps platform on the EKS cluster with Helm (run once, and after changes):
+#   AWS Load Balancer Controller, Envoy Gateway + HTTPS gateway, KServe, Prometheus + Grafana,
+#   MLflow, Evidently UI and the inference logger (our own image), and the DNS names:
+#   https://wine-quality.cloudcortex.in   https://mlflow.cloudcortex.in   https://evidently.cloudcortex.in
+#   https://grafana.cloudcortex.in
 name: Platform
 
 on:
@@ -12,10 +14,12 @@ on:
       - "k8s/gatewayclass.yaml"
       - "k8s/gateway.yaml"
       - "k8s/certificate.yaml"
-      - "k8s/kserve-values.yaml"
-      - "k8s/mlflow.yaml"
-      - "k8s/evidently.yaml"
-      - "k8s/inference-logger.yaml"
+      - "k8s/tools-auth.yaml"
+      - "k8s/monitors.yaml"
+      - "k8s/alert-rules.yaml"
+      - "k8s/grafana-dashboard.yaml"
+      - "helm/**"
+      - "inference-logger/**"
       - ".github/workflows/platform.yml"
 
 permissions:
@@ -25,7 +29,8 @@ permissions:
 env:
   CLUSTER: ${{ vars.EKS_CLUSTER }}
   REGION: ${{ vars.AWS_REGION }}
-  MODEL_HOST: wine-quality.cloudcortex.in   # the public name of the model
+  DOMAIN: cloudcortex.in                    # every tool gets <name>.cloudcortex.in
+  LOGGER_IMAGE: ${{ vars.ECR_REGISTRY }}/inference-logger
 
 jobs:
   platform:
@@ -33,6 +38,11 @@ jobs:
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
+
+      - name: Check the GitHub secret TOOLS_PASSWORD
+        env:
+          TOOLS_PASSWORD: ${{ secrets.TOOLS_PASSWORD }}
+        run: '[ -n "$TOOLS_PASSWORD" ] || { echo "Add the GitHub secret TOOLS_PASSWORD first"; exit 1; }'
 
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v6
@@ -70,16 +80,59 @@ jobs:
           helm upgrade --install kserve-crd oci://ghcr.io/kserve/charts/kserve-crd --version v0.21.0 \
             -n kserve --create-namespace --wait
           helm upgrade --install kserve oci://ghcr.io/kserve/charts/kserve-resources --version v0.21.0 \
-            -n kserve -f k8s/kserve-values.yaml --wait
+            -n kserve -f helm/kserve-values.yaml --wait
 
-      - name: MLflow, Evidently UI and the inference logger
+      - name: Prometheus and Grafana (kube-prometheus-stack)
+        env:
+          TOOLS_PASSWORD: ${{ secrets.TOOLS_PASSWORD }}
         run: |
-          kubectl apply -f k8s/mlflow.yaml -f k8s/evidently.yaml -f k8s/inference-logger.yaml
-          kubectl rollout status deployment/mlflow -n mlops --timeout=300s
-          kubectl rollout status deployment/evidently -n mlops --timeout=300s
-          kubectl rollout status deployment/inference-logger --timeout=300s
+          kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+          # Grafana's login: admin / TOOLS_PASSWORD
+          kubectl create secret generic grafana-admin -n monitoring \
+            --from-literal=admin-user=admin --from-literal=admin-password="$TOOLS_PASSWORD" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+          helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --version 96.2.1 \
+            -n monitoring -f helm/monitoring-values.yaml --wait --timeout 10m
 
-      - name: Point wine-quality.cloudcortex.in at the load balancer (Route 53)
+      - name: Build, scan and push the inference logger image
+        run: |
+          TAG=${GITHUB_SHA::7}                  # the Git commit: a new image when the code changes
+          docker build -f inference-logger/Dockerfile -t "${LOGGER_IMAGE}:${TAG}" .
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 \
+            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${LOGGER_IMAGE}:${TAG}"
+          aws ecr get-login-password --region "$REGION" | \
+            docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
+          docker push "${LOGGER_IMAGE}:${TAG}"
+
+      - name: MLflow, Evidently UI and the inference logger (community Helm charts)
+        run: |
+          helm repo add community-charts https://community-charts.github.io/helm-charts --force-update
+          helm repo add bjw-s https://bjw-s-labs.github.io/helm-charts --force-update
+          kubectl create namespace mlops --dry-run=client -o yaml | kubectl apply -f -
+          helm upgrade --install mlflow community-charts/mlflow --version 1.11.7 \
+            -n mlops -f helm/mlflow-values.yaml --wait --timeout 10m
+          helm upgrade --install evidently bjw-s/app-template --version 5.4.0 \
+            -n mlops -f helm/evidently-values.yaml --wait --timeout 10m
+          helm upgrade --install inference-logger bjw-s/app-template --version 5.4.0 \
+            -n default -f helm/inference-logger-values.yaml --wait \
+            --set controllers.main.containers.main.image.repository="$LOGGER_IMAGE" \
+            --set controllers.main.containers.main.image.tag="${GITHUB_SHA::7}"
+
+      - name: What Prometheus collects, alert rules and the Grafana dashboard
+        run: kubectl apply -f k8s/monitors.yaml -f k8s/alert-rules.yaml -f k8s/grafana-dashboard.yaml
+
+      - name: Login for the tool URLs (basic auth)
+        env:
+          TOOLS_PASSWORD: ${{ secrets.TOOLS_PASSWORD }}
+        run: |
+          # .htpasswd line for user admin: {SHA} + base64 of the SHA-1 of the password
+          HASH=$(printf '%s' "$TOOLS_PASSWORD" | openssl dgst -binary -sha1 | openssl base64)
+          kubectl create secret generic tools-basic-auth -n mlops \
+            --from-literal=.htpasswd="admin:{SHA}${HASH}" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f k8s/tools-auth.yaml
+
+      - name: Point *.cloudcortex.in at the load balancer (Route 53)
         run: |
           # Wait until the AWS Load Balancer Controller has given the gateway its NLB
           for i in $(seq 1 60); do
@@ -88,9 +141,10 @@ jobs:
             sleep 5
           done
           echo "Load balancer: $NLB"
+          # One wildcard record: wine-quality., mlflow., evidently. ... all go to the gateway
           aws route53 change-resource-record-sets --hosted-zone-id "${{ vars.HOSTED_ZONE_ID }}" \
             --change-batch "{\"Changes\": [{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {
-              \"Name\": \"${MODEL_HOST}\", \"Type\": \"CNAME\", \"TTL\": 60,
+              \"Name\": \"*.${DOMAIN}\", \"Type\": \"CNAME\", \"TTL\": 60,
               \"ResourceRecords\": [{\"Value\": \"${NLB}\"}]}}]}"
 
       - name: Wait for the HTTPS certificate
@@ -100,5 +154,6 @@ jobs:
 
       - name: Show what is running
         run: |
-          kubectl get pods -A | grep -E "NAMESPACE|mlops|kserve|envoy|inference-logger|load-balancer|cert-manager"
+          kubectl get pods -A | grep -E "NAMESPACE|mlops|kserve|envoy|inference-logger|load-balancer|cert-manager|monitoring"
           kubectl get gateway -n kserve
+          kubectl get httproute -A

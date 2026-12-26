@@ -1,0 +1,33 @@
+# What Prometheus collects besides the cluster itself (applied by platform.yml)
+---
+# 1. The drift metrics of the inference logger: GET /metrics every 30 seconds
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: inference-logger
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/service: inference-logger
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+---
+# 2. The Envoy Gateway proxies: requests, response codes and latency of every route,
+#    including https://wine-quality.cloudcortex.in (the model)
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: envoy-proxy
+  namespace: envoy-gateway-system
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: proxy
+      app.kubernetes.io/managed-by: envoy-gateway
+  podMetricsEndpoints:
+    - port: metrics
+      path: /stats/prometheus
+      interval: 30s

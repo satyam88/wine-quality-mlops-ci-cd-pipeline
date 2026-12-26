@@ -1,0 +1,61 @@
+# Inference logger + monitoring service: KServe sends it every request and response of the model.
+# Our own image (inference-logger/ in this project), built, scanned and pushed to Amazon ECR by
+# platform.yml, which also sets image.repository and image.tag. Community chart bjw-s/app-template 5.4.0,
+# namespace default:
+#   http://inference-logger.default.svc.cluster.local     (no public URL)
+#     POST /         KServe's request/response log      GET / everything logged (src/monitor.py)
+#     GET /metrics   data drift computed with Evidently, collected by Prometheus (k8s/monitors.yaml)
+fullnameOverride: inference-logger
+
+# Security (checked by Trivy in ml-pipeline.yml): not root, no extra rights
+defaultPodOptions:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000                      # the mounted folders are writable for user 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+controllers:
+  main:
+    containers:
+      main:
+        image:
+          repository: inference-logger   # set by platform.yml: <ECR registry>/inference-logger
+          tag: latest                    # set by platform.yml: the Git commit
+        probes:
+          readiness:
+            enabled: true
+            custom: true
+            spec:
+              tcpSocket:
+                port: 8080
+              initialDelaySeconds: 5
+              periodSeconds: 5
+        resources:
+          requests: {cpu: 100m, memory: 256Mi}
+          limits: {cpu: "1", memory: 1Gi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true     # only the mounted folders are writable
+          capabilities:
+            drop: [ALL]
+
+service:
+  main:
+    controller: main
+    ports:
+      http:                            # Prometheus finds /metrics by this port name
+        port: 80
+        targetPort: 8080
+
+persistence:
+  tmp:                                 # scratch space, because the root filesystem is read-only
+    type: emptyDir
+    globalMounts:
+      - path: /tmp
+  data:                                # the log file; starts empty when the pod restarts
+    type: emptyDir
+    globalMounts:
+      - path: /data

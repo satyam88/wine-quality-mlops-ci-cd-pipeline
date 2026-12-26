@@ -1,4 +1,4 @@
-# Settings for the KServe Helm chart (kserve-resources v0.21.0), used by platform.yml
+# KServe Helm chart (kserve-resources v0.21.0), installed by platform.yml
 kserve:
   controller:
     deploymentMode: Standard            # plain Kubernetes Deployments (no Knative)
