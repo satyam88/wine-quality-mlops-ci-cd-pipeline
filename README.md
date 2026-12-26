@@ -18,13 +18,26 @@ The model predicts whether a red wine is good (quality 7 or higher) from 11 lab 
 ## The pipeline
 
 ```mermaid
-flowchart LR
-  P([git push]) --> C[Unit tests<br/>Security scans]
-  C --> A[1 EDA] --> B[2 Preprocessing] --> F[3 Feature<br/>engineering] --> S[4 Data split]
-  S --> T[5 Training] --> E[6 Evaluation] --> M[7 Model<br/>testing] --> W{8 Better than<br/>the champion?}
-  W -- no --> K([keep the live model])
-  W -- yes --> I[9 Build and scan image<br/>push to Amazon ECR] --> D[10 Deploy to<br/>Kubernetes] --> L[11 Test the<br/>live model]
-  L --> G[Evidently AI<br/>drift check] -- drift --> C
+flowchart TB
+  subgraph CHECK["Checks: on every push and pull request"]
+    direction LR
+    C1[Unit tests] ~~~ C2[Security scans]
+  end
+  subgraph DATA["Data"]
+    direction LR
+    A[1 EDA] --> B[2 Preprocessing] --> F[3 Feature engineering] --> S[4 Data split]
+  end
+  subgraph MODEL["Model"]
+    direction LR
+    T[5 Training] --> E[6 Evaluation] --> M[7 Model testing] --> W[8 Select best model]
+  end
+  subgraph RELEASE["Release: only if the new model beats the live one"]
+    direction LR
+    I[9 Build image, push to ECR] --> D[10 Deploy to Kubernetes] --> L[11 Test the live model]
+  end
+  MON["Evidently AI: drift check on the live requests"]
+  CHECK --> DATA --> MODEL --> RELEASE --> MON
+  MON -- "drift: retrain" --> CHECK
 ```
 
 Three gates protect the live model: the **unit tests and security scans**, the **quality gate** on wines the model has never seen (ROC AUC of at least 0.80), and the **champion comparison**: a new model is deployed only if it beats the live one on the same test data.
