@@ -69,7 +69,7 @@ One load balancer and one HTTPS gateway serve the model and all tools, with one 
 | **Wine Model - Train and Deploy** (`ml-pipeline.yml`) | push to `src/`, `tests/`, ..., button, data drift | unit tests + security scans → training image to ECR → Airflow DAG: 1 EDA → 2 preprocessing → 3 feature engineering → 4 data split → 5 training → 6 evaluation → 7 model testing → 8 select best model → GitHub Actions: 9 image to Amazon ECR → 10 deploy to Kubernetes → 11 test the live model |
 | **Monitoring** (`monitoring.yml`) | every day, button | Drift check of the logged requests, report to Evidently, starts `ml-pipeline.yml` on drift |
 
-> The cluster runs only for demos, so the addresses in this README are not always online.
+> The cluster runs on demand to save cost, so the addresses in this README are not always online.
 
 ## Project structure
 
@@ -82,7 +82,7 @@ wine-quality-mlops-ci-cd-pipeline/
 │       ├── ml-pipeline.yml   # tests, Airflow DAG, deployment
 │       └── monitoring.yml    # drift check, retrain on drift
 ├── k8s/
-│   ├── eks-cluster.yaml      # demo EKS cluster (eksctl)
+│   ├── eks-cluster.yaml      # EKS cluster (eksctl)
 │   ├── storageclass.yaml     # gp3 disks (EBS CSI driver)
 │   ├── gatewayclass.yaml     # Envoy Gateway + AWS NLB
 │   ├── gateway.yaml          # HTTPS gateway for *.cloudcortex.in
@@ -118,7 +118,7 @@ wine-quality-mlops-ci-cd-pipeline/
 │   ├── final_test.py         # stage 7: quality gate on unseen data
 │   ├── select_model.py       # stage 8: beat the champion, register
 │   ├── monitor.py            # drift check -> Evidently
-│   └── send_traffic.py       # demo traffic for the live model
+│   └── send_traffic.py       # sends test traffic to the live model
 ├── tests/                    # pytest tests + data/sample.csv
 ├── docs/                     # diagrams and screenshots
 ├── request.json              # two wines for the smoke tests
@@ -148,4 +148,4 @@ for s in eda preprocess features split train evaluate final_test select_model; d
    Tools (user `admin`, password `TOOLS_PASSWORD`): https://airflow.cloudcortex.in, https://mlflow.cloudcortex.in, https://evidently.cloudcortex.in
    and https://grafana.cloudcortex.in (dashboard "Wine quality model")
 
-The cluster costs about USD 0.40 per hour: delete it after the demo (first the model, the `mlops` and `airflow` namespaces and the gateway, then `eksctl delete cluster -f k8s/eks-cluster.yaml`).
+The cluster costs about USD 0.40 per hour: delete it when it is not in use (first the model, the `mlops` and `airflow` namespaces and the gateway, then `eksctl delete cluster -f k8s/eks-cluster.yaml`).
